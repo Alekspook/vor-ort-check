@@ -1050,6 +1050,7 @@ function scheduleAutosave(){
   saveTimer = setTimeout(saveCurrentRecord, 700);
 }
 async function saveCurrentRecord(){
+  saveTimer = null;
   if(!currentRecordId) return;
   const rec = records.find(r=>r.id===currentRecordId);
   if(rec){ rec.updatedAt = Date.now(); }
@@ -1237,9 +1238,12 @@ async function openRecord(id){
   render();
 }
 function goHome(){
+  const editPending = !!saveTimer;
   clearTimeout(saveTimer);
   const rec = records.find(r=> r.id === currentRecordId);
-  const saved = saveCurrentRecord();
+  // Nur Öffnen und Schließen ist keine Änderung. Sonst gilt eine ältere Fassung als neu
+  // und überschreibt beim Sichern die neuere Fassung eines anderen Geräts.
+  const saved = editPending ? saveCurrentRecord() : saveRecords();
   S = null; currentRecordId = null; screen = "home";
   render();
   saved.then(()=> dehydrateRecord(rec));
@@ -1461,7 +1465,7 @@ function recordRow(r, opts){
       <button class="rec-main" onclick="openRecord('${r.id}')">
         <span class="avatar ${r.status === "draft" ? "draft" : ""}">${initials(d)}</span>
         <span class="rec-text">
-          <span class="rec-name">${escapeHtml(name)}</span>
+          <span class="rec-name">${escapeHtml(name)}${d.meta && d.meta.kopieVon ? ` <b class="firma-tag">Kopie</b>` : ""}</span>
           <span class="rec-sub">${firmaOf(d) ? `<b class="firma-tag">${escapeHtml(firmaOf(d).name)}</b> ` : ""}${status}${escapeHtml(place || "Keine Adresse")} · ${when}</span>
         </span>
       </button>
@@ -2611,7 +2615,9 @@ function scheduleBackup(delay){
   clearTimeout(backupTimer);
   backupTimer = setTimeout(runBackup, delay == null ? 5000 : delay);
 }
+const deletedHere = new Set(); // in dieser Sitzung gelöscht: nie wieder aus der Cloud holen
 function queueBackupDelete(id){
+  if(id) deletedHere.add(id);
   if(!id || pendingDeletes.includes(id)) return;
   pendingDeletes.push(id);
   idbSet(PENDING_DELETES_KEY, pendingDeletes).catch(()=>{});
@@ -2677,6 +2683,7 @@ async function runBackup(){
   if(backupRunning || !backupUser || !supabaseClient) return;
   if(navigator.onLine === false){ backupLastError = "offline"; updateBackupIndicator(); return; }
   backupRunning = true;
+  let deferred = false;
   updateBackupIndicator();
   try{
     for(const id of pendingDeletes.slice()){
@@ -2686,7 +2693,22 @@ async function runBackup(){
       await idbSet(PENDING_DELETES_KEY, pendingDeletes);
     }
     let changed = false;
-    for(const rec of recordsNotBackedUp()){
+    const dirty = recordsNotBackedUp();
+    const cloudStamps = new Map();
+    const known = dirty.filter(r=> r.backedUpAt).map(r=> r.id);
+    if(known.length){
+      const { data: rows, error } = await supabaseClient.from("backups").select("id,updated_at").eq("owner", backupUser.id).in("id", known);
+      if(error) throw error;
+      rows.forEach(row=> cloudStamps.set(row.id, row.updated_at));
+    }
+    for(const rec of dirty){
+      const cloudStamp = cloudStamps.get(rec.id);
+      if(cloudStamp && cloudStamp > rec.backedUpAt && cloudStamp !== rec.updatedAt){
+        // Auf einem anderen Gerät geändert, seit dieses Gerät zuletzt gesichert hat: nicht überschreiben.
+        if(rec.id === currentRecordId) deferred = true;
+        else await keepBothVersions(rec);
+        continue;
+      }
       const stamp = rec.updatedAt;
       const packed = await packPhotos(rec.data);
       const { error } = await supabaseClient.from("backups").upsert(
@@ -2706,9 +2728,80 @@ async function runBackup(){
   }finally{
     backupRunning = false;
     updateBackupIndicator();
-    if(recordsNotBackedUp().length || pendingDeletes.length) scheduleBackup(backupLastError ? 60000 : 3000);
+    if(recordsNotBackedUp().length || pendingDeletes.length) scheduleBackup(backupLastError || deferred ? 60000 : 3000);
   }
 }
+/* ---------- Abgleich zwischen Geräten ----------
+   Holt Checks, die auf einem anderen Gerät neu angelegt oder geändert wurden.
+   Regeln: Was auf diesem Gerät noch nicht gesichert ist, wird nie überschrieben.
+   Der gerade geöffnete Check wird nicht angefasst. Gelöscht wird nichts. */
+let syncRunning = false;
+let lastSyncAt = null;
+async function fetchCloudRecord(id){
+  const { data: row, error } = await supabaseClient.from("backups").select("id,status,updated_at,data").eq("owner", backupUser.id).eq("id", id).maybeSingle();
+  if(error) throw error;
+  if(!row) return null;
+  const data = normalizeRecordData(await unpackPhotos(row.data));
+  return { id: row.id, status: row.status, updatedAt: row.updated_at, backedUpAt: row.updated_at, data };
+}
+function needsPull(id, cloudStamp){
+  if(deletedHere.has(id) || pendingDeletes.includes(id)) return false;
+  const local = records.find(r=> r.id === id);
+  if(!local) return true;
+  if(id === currentRecordId) return false;
+  if(!local.backedUpAt || local.backedUpAt < local.updatedAt) return false;
+  return cloudStamp > local.updatedAt;
+}
+async function syncFromCloud(){
+  if(syncRunning || backupBusy || !backupUser || !supabaseClient || loadFailed || navigator.onLine === false) return;
+  syncRunning = true;
+  let pulled = 0;
+  try{
+    const { data: rows, error } = await supabaseClient.from("backups").select("id,updated_at").eq("owner", backupUser.id);
+    if(error) throw error;
+    for(const row of rows){
+      if(!needsPull(row.id, row.updated_at)) continue;
+      const fresh = await fetchCloudRecord(row.id);
+      // Während des Ladens kann der Check hier geöffnet oder geändert worden sein: dann nicht ersetzen.
+      if(!fresh || !needsPull(fresh.id, fresh.updatedAt)) continue;
+      const i = records.findIndex(r=> r.id === fresh.id);
+      if(i === -1) records.push(fresh); else records[i] = fresh;
+      delete pdfCache[fresh.id];
+      await saveRecords();
+      dehydrateRecord(fresh);
+      pulled++;
+    }
+    lastSyncAt = Date.now();
+  }catch(e){
+    console.warn("Abgleich fehlgeschlagen", e);
+  }finally{
+    syncRunning = false;
+    updateBackupIndicator();
+    if(pulled){
+      if(screen !== "form") render();
+      showToast(pulled === 1 ? "1 Vor-Ort-Check vom anderen Gerät übernommen." : `${pulled} Vor-Ort-Checks vom anderen Gerät übernommen.`);
+    }
+  }
+}
+/* Derselbe Check wurde auf zwei Geräten geändert. Keine Fassung geht verloren:
+   die Fassung aus der Cloud (vom anderen Gerät) bleibt, wie sie ist, die
+   Änderungen von diesem Gerät werden als eigene Kopie aufgehoben. */
+async function keepBothVersions(rec){
+  const cloud = await fetchCloudRecord(rec.id);
+  if(!cloud || rec.id === currentRecordId || !records.includes(rec)) return;
+  const copyId = cryptoId();
+  const copy = { id: copyId, status: rec.status, updatedAt: rec.updatedAt, data: rec.data };
+  copy.data.meta = Object.assign({}, copy.data.meta, { id: copyId, kopieVon: rec.id, kopieAm: Date.now() });
+  const i = records.indexOf(rec);
+  records.splice(i, 1, cloud, copy);
+  delete pdfCache[rec.id];
+  await saveRecords();
+  dehydrateRecord(cloud);
+  if(screen !== "form") render();
+  const d = cloud.data, name = [d.kunde.vorname, d.kunde.nachname].filter(Boolean).join(" ") || "Ohne Namen";
+  safeAlert(`„${name}“ wurde auf zwei Geräten geändert. Beide Fassungen sind erhalten: die vom anderen Gerät wie bisher, die von diesem Gerät als „Kopie“.`);
+}
+
 /* Cloud-Speicher aufräumen (Server-Funktion "cleanup-photos"): löscht Fotos,
    die in keinem Backup mehr vorkommen und älter als 14 Tage sind, z. B. von
    Kunden, die durch das 15er-Limit aus der App gefallen sind. Höchstens
@@ -2746,6 +2839,7 @@ async function restoreFromBackup(){
       backupRestoreProgress = `Stelle wieder her… ${done+1} von ${missing.length}`; render();
       const data = normalizeRecordData(await unpackPhotos(row.data));
       const restored = { id: row.id, status: row.status, updatedAt: row.updated_at, backedUpAt: row.updated_at, data };
+      if(records.some(r=> r.id === row.id)){ done++; continue; }
       records.push(restored);
       await saveRecords();
       dehydrateRecord(restored);
@@ -2772,7 +2866,8 @@ function backupStatusText(){
   if(backupLastError) return `Fehler — ${open} noch nicht gesichert, neuer Versuch folgt`;
   if(open) return `${open} noch nicht gesichert`;
   const t = backupLastOk ? ` · zuletzt ${new Date(backupLastOk).toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"})}` : "";
-  return `Alle ${records.length} gesichert${t}`;
+  const sy = lastSyncAt ? ` · abgeglichen ${new Date(lastSyncAt).toLocaleTimeString("de-DE",{hour:"2-digit",minute:"2-digit"})}` : "";
+  return `Alle ${records.length} gesichert${t}${sy}`;
 }
 function backupNeedsAttention(){
   return !!supabaseClient && (!backupUser || (!!backupLastError && backupLastError !== "offline"));
@@ -2866,7 +2961,7 @@ function renderBackupScreen(){
   }else if(!backupUser){
     body = `
       <div class="card">
-        <h3>Cloud-Backup einrichten<span class="hint">Einmal pro Gerät anmelden. Danach werden alle Vor-Ort-Checks automatisch gesichert und lassen sich auf einem neuen Gerät wiederherstellen.</span></h3>
+        <h3>Cloud-Backup einrichten<span class="hint">Einmal pro Gerät anmelden. Danach werden alle Vor-Ort-Checks automatisch gesichert und zwischen deinen Geräten abgeglichen.</span></h3>
         <div class="field">
           <label class="field-label" for="backupEmailInput">E-Mail</label>
           <input type="email" id="backupEmailInput" autocomplete="username" value="${escapeAttr(backupEmail)}" oninput="backupEmail=this.value">
@@ -2888,7 +2983,7 @@ function renderBackupScreen(){
         <button class="action-btn primary" ${busyAttr} onclick="runBackup()">${icon("cloud",18)} Jetzt sichern</button>
       </div>
       <div class="card">
-        <h3>Wiederherstellen<span class="hint">Holt alle gesicherten Vor-Ort-Checks, die auf diesem Gerät fehlen, samt Fotos zurück. Vorhandene werden nicht überschrieben.</span></h3>
+        <h3>Wiederherstellen<span class="hint">Läuft automatisch beim Öffnen der App und jede Minute. Hier von Hand anstoßen: holt gesicherte Vor-Ort-Checks, die auf diesem Gerät fehlen, samt Fotos.</span></h3>
         ${backupRestoreProgress ? `<div class="note" style="margin:0 0 12px;color:var(--ink);">${escapeHtml(backupRestoreProgress)}</div>` : ""}
         ${backupMessage ? `<div class="note" style="margin:0 0 12px;color:var(--ink);">${escapeHtml(backupMessage)}</div>` : ""}
         <button class="action-btn" ${busyAttr} onclick="restoreFromBackup()">Aus Backup wiederherstellen</button>
@@ -2922,10 +3017,13 @@ if(supabaseClient){
       backupLastError = null;
       render();
       scheduleBackup(1000);
+      if(backupUser) setTimeout(syncFromCloud, 1500);
     }
   });
 }
-window.addEventListener("online", ()=> scheduleBackup(1000));
+window.addEventListener("online", ()=>{ scheduleBackup(1000); syncFromCloud(); });
+document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState === "visible") syncFromCloud(); });
+setInterval(()=>{ if(document.visibilityState === "visible") syncFromCloud(); }, 60000);
 
 /* PDF-Farben je Firma. "blue" = Linien/Rahmen, "blueDeep" = Abschnitts-Marken
    und Überschriften, "bar" = Farbverlauf der Linie unter dem Kopf. Checks ohne
